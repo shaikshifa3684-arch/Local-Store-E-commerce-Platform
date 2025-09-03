@@ -1,0 +1,830 @@
+"""
+Single-file Flask e-commerce demo for a local store.
+
+Features:
+- Product listings with images, descriptions, prices
+- Browse, search, sort & filter (category, price range)
+- Product detail pages with user reviews
+- Shopping cart stored in session
+- Checkout (mock payment) -> creates Order with tracking code
+- Order tracking page (by tracking code)
+- Customer support message form
+- User auth (register/login) with Flask-Login
+- Admin section for CRUD on products and viewing orders (admin flag)
+
+How to run:
+1. Create a virtualenv and install dependencies:
+   python -m venv venv
+   source venv/bin/activate  # Unix
+   venv\Scripts\activate   # Windows
+   pip install Flask Flask-Login Flask-WTF Flask-SQLAlchemy email-validator
+
+2. Run the app:
+   python flask_local_store_ecommerce.py
+
+3. Open http://127.0.0.1:5000
+
+Notes / production considerations:
+- This is a demo. For production, use HTTPS, secure cookie settings,
+  CSRF protection (Flask-WTF already used), proper file storage (S3),
+  real payment provider (Stripe/PayPal), rate limiting, and input sanitization.
+- Uploaded images are saved to static/uploads in this demo.
+
+"""
+
+import os
+from flask import Flask, render_template_string, request, redirect, url_for, flash, session, send_from_directory, abort
+from flask_sqlalchemy import SQLAlchemy
+from flask_wtf import FlaskForm
+from wtforms import StringField, PasswordField, SubmitField, DecimalField, TextAreaField, IntegerField, FileField, SelectField
+from wtforms.validators import DataRequired, Email, Length, NumberRange, Optional, ValidationError
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+from flask_login import LoginManager, login_user, logout_user, login_required, current_user, UserMixin
+from datetime import datetime
+import uuid
+
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+UPLOAD_FOLDER = os.path.join(BASE_DIR, 'static', 'uploads')
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+app = Flask(__name__)
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'dev-secret-key-change-me')
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(BASE_DIR, 'store.db')
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+app.config['ALLOWED_EXTENSIONS'] = {'png', 'jpg', 'jpeg', 'gif'}
+
+ALLOWED = app.config['ALLOWED_EXTENSIONS']
+
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED
+
+db = SQLAlchemy(app)
+login_manager = LoginManager(app)
+login_manager.login_view = 'login'
+
+# -----------------
+# Models
+# -----------------
+class User(UserMixin, db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(256), nullable=False)
+    name = db.Column(db.String(120), nullable=True)
+    is_admin = db.Column(db.Boolean, default=False)
+
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
+
+    def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
+
+class Product(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(200), nullable=False)
+    slug = db.Column(db.String(200), unique=True, nullable=False)
+    description = db.Column(db.Text, nullable=True)
+    price = db.Column(db.Numeric(10,2), nullable=False)
+    category = db.Column(db.String(120), nullable=True)
+    image = db.Column(db.String(300), nullable=True)
+    stock = db.Column(db.Integer, default=0)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+class Review(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    product_id = db.Column(db.Integer, db.ForeignKey('product.id'), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    rating = db.Column(db.Integer, nullable=False)
+    content = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+class Order(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
+    total_amount = db.Column(db.Numeric(10,2), nullable=False)
+    status = db.Column(db.String(50), default='Processing')
+    tracking_code = db.Column(db.String(36), unique=True, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    name = db.Column(db.String(200))
+    email = db.Column(db.String(200))
+    address = db.Column(db.Text)
+
+class OrderItem(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    order_id = db.Column(db.Integer, db.ForeignKey('order.id'), nullable=False)
+    product_id = db.Column(db.Integer, db.ForeignKey('product.id'), nullable=False)
+    quantity = db.Column(db.Integer, nullable=False)
+    price = db.Column(db.Numeric(10,2), nullable=False)
+
+class SupportMessage(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(200))
+    email = db.Column(db.String(200))
+    message = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+# -----------------
+# Forms
+# -----------------
+class RegisterForm(FlaskForm):
+    email = StringField('Email', validators=[DataRequired(), Email(), Length(max=120)])
+    password = PasswordField('Password', validators=[DataRequired(), Length(min=6)])
+    name = StringField('Full name', validators=[Optional(), Length(max=120)])
+    submit = SubmitField('Register')
+    def validate_email(self, field):
+        if User.query.filter_by(email=field.data.lower().strip()).first():
+            raise ValidationError('Email already registered.')
+
+class LoginForm(FlaskForm):
+    email = StringField('Email', validators=[DataRequired(), Email(), Length(max=120)])
+    password = PasswordField('Password', validators=[DataRequired()])
+    submit = SubmitField('Login')
+
+class ProductForm(FlaskForm):
+    name = StringField('Name', validators=[DataRequired(), Length(max=200)])
+    slug = StringField('Slug', validators=[DataRequired(), Length(max=200)])
+    description = TextAreaField('Description', validators=[Optional()])
+    price = DecimalField('Price', validators=[DataRequired(), NumberRange(min=0)])
+    category = StringField('Category', validators=[Optional(), Length(max=120)])
+    stock = IntegerField('Stock', validators=[NumberRange(min=0)])
+    image = FileField('Image (optional)')
+    submit = SubmitField('Save')
+
+class ReviewForm(FlaskForm):
+    rating = SelectField('Rating', choices=[(str(i), i) for i in range(1,6)], validators=[DataRequired()])
+    content = TextAreaField('Review', validators=[Optional(), Length(max=2000)])
+    submit = SubmitField('Submit Review')
+
+class CheckoutForm(FlaskForm):
+    name = StringField('Full name', validators=[DataRequired(), Length(max=200)])
+    email = StringField('Email', validators=[DataRequired(), Email(), Length(max=200)])
+    address = TextAreaField('Shipping address', validators=[DataRequired(), Length(max=2000)])
+    submit = SubmitField('Place Order')
+
+class SupportForm(FlaskForm):
+    name = StringField('Name', validators=[DataRequired(), Length(max=200)])
+    email = StringField('Email', validators=[DataRequired(), Email(), Length(max=200)])
+    message = TextAreaField('Message', validators=[DataRequired(), Length(max=3000)])
+    submit = SubmitField('Send')
+
+# -----------------
+# Auth helpers
+# -----------------
+@login_manager.user_loader
+def load_user(user_id):
+    return User.query.get(int(user_id))
+
+def admin_required(f):
+    from functools import wraps
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not current_user.is_authenticated or not current_user.is_admin:
+            abort(403)
+        return f(*args, **kwargs)
+    return decorated
+
+# -----------------
+# Utility: cart stored in session
+# -----------------
+CART_KEY = 'cart'
+
+def get_cart():
+    return session.get(CART_KEY, {})
+
+def save_cart(cart):
+    session[CART_KEY] = cart
+    session.modified = True
+
+def cart_total_and_items():
+    cart = get_cart()
+    items = []
+    total = 0
+    for pid, qty in cart.items():
+        p = Product.query.get(int(pid))
+        if not p:
+            continue
+        qty = int(qty)
+        items.append({'product': p, 'quantity': qty, 'subtotal': float(p.price)*qty})
+        total += float(p.price)*qty
+    return total, items
+
+# -----------------
+# Routes - public
+# -----------------
+@app.before_first_request
+def create_tables():
+    db.create_all()
+
+@app.route('/')
+def home():
+    # filters: q, category, min_price, max_price, sort
+    q = request.args.get('q', '').strip()
+    category = request.args.get('category', '')
+    try:
+        min_price = float(request.args.get('min_price')) if request.args.get('min_price') else None
+    except ValueError:
+        min_price = None
+    try:
+        max_price = float(request.args.get('max_price')) if request.args.get('max_price') else None
+    except ValueError:
+        max_price = None
+    sort = request.args.get('sort', 'newest')
+
+    products = Product.query
+    if q:
+        products = products.filter(Product.name.ilike(f'%{q}%'))
+    if category:
+        products = products.filter(Product.category==category)
+    if min_price is not None:
+        products = products.filter(Product.price >= min_price)
+    if max_price is not None:
+        products = products.filter(Product.price <= max_price)
+
+    if sort == 'price_asc':
+        products = products.order_by(Product.price.asc())
+    elif sort == 'price_desc':
+        products = products.order_by(Product.price.desc())
+    else:
+        products = products.order_by(Product.created_at.desc())
+
+    products = products.all()
+    categories = [c[0] for c in db.session.query(Product.category).distinct().all() if c[0]]
+    total, cart_items = cart_total_and_items()
+    return render_template_string(HOME_TEMPLATE, products=products, categories=categories, cart_items=cart_items, total=total)
+
+@app.route('/product/<slug>', methods=['GET', 'POST'])
+def product_detail(slug):
+    p = Product.query.filter_by(slug=slug).first_or_404()
+    form = ReviewForm()
+    if form.validate_on_submit():
+        if not current_user.is_authenticated:
+            flash('Please log in to leave a review.', 'warning')
+            return redirect(url_for('login'))
+        r = Review(product_id=p.id, user_id=current_user.id, rating=int(form.rating.data), content=form.content.data.strip())
+        db.session.add(r)
+        db.session.commit()
+        flash('Review submitted.', 'success')
+        return redirect(url_for('product_detail', slug=slug))
+    reviews = Review.query.filter_by(product_id=p.id).order_by(Review.created_at.desc()).all()
+    total, cart_items = cart_total_and_items()
+    return render_template_string(PRODUCT_TEMPLATE, product=p, reviews=reviews, form=form, cart_items=cart_items, total=total)
+
+@app.route('/uploads/<filename>')
+def uploaded_file(filename):
+    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+
+# Cart actions
+@app.route('/cart')
+def view_cart():
+    total, items = cart_total_and_items()
+    return render_template_string(CART_TEMPLATE, items=items, total=total)
+
+@app.route('/cart/add/<int:product_id>', methods=['POST'])
+def cart_add(product_id):
+    p = Product.query.get_or_404(product_id)
+    qty = int(request.form.get('quantity', 1))
+    if qty < 1:
+        qty = 1
+    cart = get_cart()
+    cart[str(p.id)] = cart.get(str(p.id), 0) + qty
+    save_cart(cart)
+    flash('Added to cart.', 'success')
+    return redirect(request.referrer or url_for('home'))
+
+@app.route('/cart/update', methods=['POST'])
+def cart_update():
+    cart = get_cart()
+    for key, val in request.form.items():
+        if key.startswith('qty_'):
+            pid = key.split('_',1)[1]
+            try:
+                q = int(val)
+            except ValueError:
+                q = 0
+            if q <= 0:
+                cart.pop(pid, None)
+            else:
+                cart[pid] = q
+    save_cart(cart)
+    flash('Cart updated.', 'info')
+    return redirect(url_for('view_cart'))
+
+@app.route('/cart/clear')
+def cart_clear():
+    save_cart({})
+    flash('Cart cleared.', 'info')
+    return redirect(url_for('home'))
+
+# Checkout (mock)
+@app.route('/checkout', methods=['GET', 'POST'])
+def checkout():
+    total, items = cart_total_and_items()
+    if not items:
+        flash('Cart is empty.', 'warning')
+        return redirect(url_for('home'))
+    form = CheckoutForm()
+    if form.validate_on_submit():
+        # Create order
+        tracking = str(uuid.uuid4())
+        order = Order(user_id=current_user.id if current_user.is_authenticated else None,
+                      total_amount=total, status='Processing', tracking_code=tracking,
+                      name=form.name.data.strip(), email=form.email.data.strip(), address=form.address.data.strip())
+        db.session.add(order)
+        db.session.commit()
+        for it in items:
+            oi = OrderItem(order_id=order.id, product_id=it['product'].id, quantity=it['quantity'], price=it['product'].price)
+            db.session.add(oi)
+            # reduce stock
+            if it['product'].stock is not None:
+                try:
+                    it['product'].stock = max(0, int(it['product'].stock) - int(it['quantity']))
+                except Exception:
+                    pass
+        db.session.commit()
+        # clear cart
+        save_cart({})
+        flash(f'Order placed. Your tracking code: {tracking}', 'success')
+        return redirect(url_for('order_tracking', code=tracking))
+    return render_template_string(CHECKOUT_TEMPLATE, form=form, items=items, total=total)
+
+@app.route('/track/<code>')
+def order_tracking(code):
+    order = Order.query.filter_by(tracking_code=code).first()
+    return render_template_string(TRACK_TEMPLATE, order=order)
+
+# Support
+@app.route('/support', methods=['GET', 'POST'])
+def support():
+    form = SupportForm()
+    if form.validate_on_submit():
+        msg = SupportMessage(name=form.name.data.strip(), email=form.email.data.strip(), message=form.message.data.strip())
+        db.session.add(msg)
+        db.session.commit()
+        flash('Support message sent. We will contact you soon.', 'success')
+        return redirect(url_for('home'))
+    return render_template_string(SUPPORT_TEMPLATE, form=form)
+
+# -----------------
+# Auth routes
+# -----------------
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    form = RegisterForm()
+    if form.validate_on_submit():
+        u = User(email=form.email.data.lower().strip(), name=form.name.data.strip())
+        u.set_password(form.password.data)
+        # first user becomes admin automatically
+        if User.query.count() == 0:
+            u.is_admin = True
+        db.session.add(u)
+        db.session.commit()
+        flash('Registered. You can log in now.', 'success')
+        return redirect(url_for('login'))
+    return render_template_string(REGISTER_TEMPLATE, form=form)
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    form = LoginForm()
+    if form.validate_on_submit():
+        u = User.query.filter_by(email=form.email.data.lower().strip()).first()
+        if u and u.check_password(form.password.data):
+            login_user(u)
+            flash('Logged in.', 'success')
+            return redirect(url_for('home'))
+        flash('Invalid credentials', 'danger')
+    return render_template_string(LOGIN_TEMPLATE, form=form)
+
+@app.route('/logout')
+@login_required
+def logout():
+    logout_user()
+    flash('Logged out.', 'info')
+    return redirect(url_for('home'))
+
+# -----------------
+# Admin: product CRUD and order list
+# -----------------
+@app.route('/admin')
+@admin_required
+def admin_index():
+    products = Product.query.order_by(Product.created_at.desc()).all()
+    orders = Order.query.order_by(Order.created_at.desc()).all()
+    return render_template_string(ADMIN_INDEX_TEMPLATE, products=products, orders=orders)
+
+@app.route('/admin/product/create', methods=['GET', 'POST'])
+@admin_required
+def admin_product_create():
+    form = ProductForm()
+    if form.validate_on_submit():
+        filename = None
+        f = form.image.data
+        if f and hasattr(f, 'filename') and allowed_file(f.filename):
+            filename = secure_filename(f.filename)
+            fname = f"{uuid.uuid4().hex}_{filename}"
+            f.save(os.path.join(app.config['UPLOAD_FOLDER'], fname))
+            filename = fname
+        p = Product(name=form.name.data.strip(), slug=form.slug.data.strip(), description=form.description.data.strip(), price=form.price.data, category=form.category.data.strip() if form.category.data else None, stock=form.stock.data or 0, image=filename)
+        db.session.add(p)
+        db.session.commit()
+        flash('Product created.', 'success')
+        return redirect(url_for('admin_index'))
+    return render_template_string(ADMIN_PRODUCT_FORM, form=form, action='Create')
+
+@app.route('/admin/product/<int:pid>/edit', methods=['GET', 'POST'])
+@admin_required
+def admin_product_edit(pid):
+    p = Product.query.get_or_404(pid)
+    form = ProductForm(obj=p)
+    if form.validate_on_submit():
+        f = form.image.data
+        if f and hasattr(f, 'filename') and allowed_file(f.filename):
+            filename = secure_filename(f.filename)
+            fname = f"{uuid.uuid4().hex}_{filename}"
+            f.save(os.path.join(app.config['UPLOAD_FOLDER'], fname))
+            p.image = fname
+        p.name = form.name.data.strip()
+        p.slug = form.slug.data.strip()
+        p.description = form.description.data.strip()
+        p.price = form.price.data
+        p.category = form.category.data.strip() if form.category.data else None
+        p.stock = form.stock.data or 0
+        db.session.commit()
+        flash('Product updated.', 'success')
+        return redirect(url_for('admin_index'))
+    return render_template_string(ADMIN_PRODUCT_FORM, form=form, action='Edit')
+
+@app.route('/admin/product/<int:pid>/delete', methods=['POST'])
+@admin_required
+def admin_product_delete(pid):
+    p = Product.query.get_or_404(pid)
+    db.session.delete(p)
+    db.session.commit()
+    flash('Product deleted.', 'info')
+    return redirect(url_for('admin_index'))
+
+@app.route('/admin/order/<int:oid>/update', methods=['POST'])
+@admin_required
+def admin_order_update(oid):
+    o = Order.query.get_or_404(oid)
+    status = request.form.get('status')
+    if status:
+        o.status = status
+        db.session.commit()
+        flash('Order status updated.', 'success')
+    return redirect(url_for('admin_index'))
+
+# -----------------
+# Minimal templates (render_template_string for single-file demo)
+# -----------------
+BASE = """
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+  <title>Local Store</title>
+</head>
+<body>
+<nav class="navbar navbar-expand-lg navbar-light bg-light mb-4">
+  <div class="container-fluid">
+    <a class="navbar-brand" href="{{ url_for('home') }}">Local Store</a>
+    <div class="d-flex">
+      <form class="d-flex me-2" action="{{ url_for('home') }}">
+        <input class="form-control form-control-sm me-1" type="search" name="q" placeholder="Search" value="{{ request.args.get('q','') }}">
+        <button class="btn btn-sm btn-outline-primary" type="submit">Search</button>
+      </form>
+      <a class="btn btn-outline-secondary btn-sm me-1" href="{{ url_for('view_cart') }}">Cart ({{ cart_items|length if cart_items else 0 }})</a>
+      <a class="btn btn-outline-info btn-sm me-1" href="{{ url_for('support') }}">Support</a>
+      {% if current_user.is_authenticated %}
+        <span class="me-2">{{ current_user.name or current_user.email }}</span>
+        <a class="btn btn-outline-secondary btn-sm me-1" href="{{ url_for('logout') }}">Logout</a>
+        {% if current_user.is_admin %}<a class="btn btn-sm btn-primary" href="{{ url_for('admin_index') }}">Admin</a>{% endif %}
+      {% else %}
+        <a class="btn btn-sm btn-primary me-1" href="{{ url_for('login') }}">Login</a>
+        <a class="btn btn-sm btn-outline-primary" href="{{ url_for('register') }}">Register</a>
+      {% endif %}
+    </div>
+  </div>
+</nav>
+<div class="container">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      {% for cat, msg in messages %}
+        <div class="alert alert-{{ 'info' if cat=='info' else cat }}">{{ msg }}</div>
+      {% endfor %}
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</div>
+</body>
+</html>
+"""
+
+HOME_TEMPLATE = BASE.replace('{% block content %}{% endblock %}',
+    """
+<div class="row">
+  <div class="col-md-3">
+    <h5>Filters</h5>
+    <form method="get" action="{{ url_for('home') }}">
+      <div class="mb-2">
+        <label class="form-label">Category</label>
+        <select name="category" class="form-select form-select-sm">
+          <option value="">All</option>
+          {% for c in categories %}
+            <option value="{{ c }}" {% if request.args.get('category')==c %}selected{% endif %}>{{ c }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="mb-2">
+        <label class="form-label">Min price</label>
+        <input name="min_price" class="form-control form-control-sm" value="{{ request.args.get('min_price','') }}">
+      </div>
+      <div class="mb-2">
+        <label class="form-label">Max price</label>
+        <input name="max_price" class="form-control form-control-sm" value="{{ request.args.get('max_price','') }}">
+      </div>
+      <div class="mb-2">
+        <label class="form-label">Sort</label>
+        <select name="sort" class="form-select form-select-sm">
+          <option value="newest">Newest</option>
+          <option value="price_asc" {% if request.args.get('sort')=='price_asc' %}selected{% endif %}>Price: Low &uarr;</option>
+          <option value="price_desc" {% if request.args.get('sort')=='price_desc' %}selected{% endif %}>Price: High &darr;</option>
+        </select>
+      </div>
+      <button class="btn btn-sm btn-primary" type="submit">Apply</button>
+    </form>
+  </div>
+  <div class="col-md-9">
+    <div class="row">
+      {% for p in products %}
+      <div class="col-md-4 mb-3">
+        <div class="card h-100">
+          {% if p.image %}
+            <img src="{{ url_for('uploaded_file', filename=p.image) }}" class="card-img-top" style="height:160px;object-fit:cover;">
+          {% else %}
+            <div style="height:160px;background:#eee;display:flex;align-items:center;justify-content:center;">No image</div>
+          {% endif %}
+          <div class="card-body d-flex flex-column">
+            <h5 class="card-title">{{ p.name }}</h5>
+            <p class="card-text">{{ p.description[:90] }}{% if p.description and p.description|length>90 %}...{% endif %}</p>
+            <div class="mt-auto">
+              <p class="mb-1"><strong>₹ {{ p.price }}</strong></p>
+              <a class="btn btn-sm btn-primary" href="{{ url_for('product_detail', slug=p.slug) }}">View</a>
+              <form method="post" action="{{ url_for('cart_add', product_id=p.id) }}" style="display:inline">
+                <input type="hidden" name="quantity" value="1">
+                <button class="btn btn-sm btn-outline-success">Add</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+"""
+)
+
+PRODUCT_TEMPLATE = BASE.replace('{% block content %}{% endblock %}',
+    """
+<div class="row">
+  <div class="col-md-6">
+    {% if product.image %}
+      <img src="{{ url_for('uploaded_file', filename=product.image) }}" class="img-fluid">
+    {% else %}
+      <div style="height:300px;background:#eee;display:flex;align-items:center;justify-content:center;">No image</div>
+    {% endif %}
+  </div>
+  <div class="col-md-6">
+    <h3>{{ product.name }}</h3>
+    <p>{{ product.description }}</p>
+    <p><strong>Price: ₹ {{ product.price }}</strong></p>
+    <p>Stock: {{ product.stock }}</p>
+    <form method="post" action="{{ url_for('cart_add', product_id=product.id) }}">
+      <div class="input-group mb-2" style="max-width:140px;">
+        <input name="quantity" type="number" value="1" min="1" class="form-control form-control-sm">
+        <button class="btn btn-success btn-sm">Add to cart</button>
+      </div>
+    </form>
+    <hr>
+    <h5>Reviews</h5>
+    {% for r in reviews %}
+      <div class="mb-2">
+        <strong>{{ r.rating }} / 5</strong> - <small>{{ r.created_at.strftime('%Y-%m-%d') }}</small>
+        <p>{{ r.content }}</p>
+      </div>
+    {% else %}
+      <p>No reviews yet.</p>
+    {% endfor %}
+    {% if current_user.is_authenticated %}
+      <form method="post">
+        {{ form.hidden_tag() }}
+        <div class="mb-2">{{ form.rating.label }} {{ form.rating(class_='form-select form-select-sm') }}</div>
+        <div class="mb-2">{{ form.content(class_='form-control', rows=3) }}</div>
+        <button class="btn btn-primary btn-sm">Submit review</button>
+      </form>
+    {% else %}
+      <p><a href="{{ url_for('login') }}">Log in</a> to leave a review.</p>
+    {% endif %}
+  </div>
+</div>
+"""
+)
+
+CART_TEMPLATE = BASE.replace('{% block content %}{% endblock %}',
+    """
+<h3>Your cart</h3>
+<form method="post" action="{{ url_for('cart_update') }}">
+  <table class="table">
+    <thead><tr><th>Product</th><th>Price</th><th>Qty</th><th>Subtotal</th></tr></thead>
+    <tbody>
+      {% for it in items %}
+      <tr>
+        <td>{{ it.product.name }}</td>
+        <td>₹ {{ it.product.price }}</td>
+        <td><input name="qty_{{ it.product.id }}" type="number" value="{{ it.quantity }}" min="0" class="form-control form-control-sm" style="width:80px;"></td>
+        <td>₹ {{ '%.2f'|format(it.subtotal) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <div class="d-flex justify-content-between">
+    <div>
+      <a class="btn btn-outline-secondary" href="{{ url_for('home') }}">Continue shopping</a>
+      <a class="btn btn-outline-danger" href="{{ url_for('cart_clear') }}">Clear cart</a>
+    </div>
+    <div>
+      <strong>Total: ₹ {{ '%.2f'|format(total) }}</strong>
+      <button class="btn btn-primary ms-2">Update</button>
+      <a class="btn btn-success ms-2" href="{{ url_for('checkout') }}">Checkout</a>
+    </div>
+  </div>
+</form>
+"""
+)
+
+CHECKOUT_TEMPLATE = BASE.replace('{% block content %}{% endblock %}',
+    """
+<h3>Checkout</h3>
+<form method="post">
+  {{ form.hidden_tag() }}
+  <div class="mb-2">{{ form.name.label }} {{ form.name(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.email.label }} {{ form.email(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.address.label }} {{ form.address(class_='form-control', rows=3) }}</div>
+  <h5>Items</h5>
+  <ul>
+    {% for it in items %}
+      <li>{{ it.product.name }} x {{ it.quantity }} - ₹ {{ '%.2f'|format(it.subtotal) }}</li>
+    {% endfor %}
+  </ul>
+  <p><strong>Total: ₹ {{ '%.2f'|format(total) }}</strong></p>
+  <button class="btn btn-success">Place Order (mock)</button>
+</form>
+"""
+)
+
+TRACK_TEMPLATE = BASE.replace('{% block content %}{% endblock %}',
+    """
+<h3>Order tracking</h3>
+{% if order %}
+  <p>Tracking code: <strong>{{ order.tracking_code }}</strong></p>
+  <p>Status: <strong>{{ order.status }}</strong></p>
+  <p>Placed: {{ order.created_at.strftime('%Y-%m-%d') }}</p>
+  <p>Name: {{ order.name }}</p>
+  <p>Email: {{ order.email }}</p>
+  <p>Address: <pre>{{ order.address }}</pre></p>
+  <h5>Items</h5>
+  <ul>
+    {% for it in order.orderitem_set %}
+      <li>Product ID {{ it.product_id }} x {{ it.quantity }} @ ₹ {{ it.price }}</li>
+    {% endfor %}
+{% else %}
+  <p>Order not found.</p>
+{% endif %}
+"""
+)
+
+SUPPORT_TEMPLATE = BASE.replace('{% block content %}{% endblock %}',
+    """
+<h3>Customer Support</h3>
+<form method="post">
+  {{ form.hidden_tag() }}
+  <div class="mb-2">{{ form.name.label }} {{ form.name(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.email.label }} {{ form.email(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.message.label }} {{ form.message(class_='form-control', rows=5) }}</div>
+  <button class="btn btn-primary">Send</button>
+</form>
+"""
+)
+
+REGISTER_TEMPLATE = BASE.replace('{% block content %}{% endblock %}',
+    """
+<h3>Register</h3>
+<form method="post">
+  {{ form.hidden_tag() }}
+  <div class="mb-2">{{ form.email.label }} {{ form.email(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.password.label }} {{ form.password(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.name.label }} {{ form.name(class_='form-control') }}</div>
+  <button class="btn btn-primary">Register</button>
+</form>
+"""
+)
+
+LOGIN_TEMPLATE = BASE.replace('{% block content %}{% endblock %}',
+    """
+<h3>Login</h3>
+<form method="post">
+  {{ form.hidden_tag() }}
+  <div class="mb-2">{{ form.email.label }} {{ form.email(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.password.label }} {{ form.password(class_='form-control') }}</div>
+  <button class="btn btn-primary">Login</button>
+</form>
+"""
+)
+
+ADMIN_INDEX_TEMPLATE = BASE.replace('{% block content %}{% endblock %}',
+    """
+<h3>Admin</h3>
+<a class="btn btn-success mb-3" href="{{ url_for('admin_product_create') }}">Add product</a>
+<h5>Products</h5>
+<table class="table">
+  <thead><tr><th>ID</th><th>Name</th><th>Price</th><th>Stock</th><th>Actions</th></tr></thead>
+  <tbody>
+    {% for p in products %}
+    <tr>
+      <td>{{ p.id }}</td>
+      <td>{{ p.name }}</td>
+      <td>₹ {{ p.price }}</td>
+      <td>{{ p.stock }}</td>
+      <td>
+        <a class="btn btn-sm btn-secondary" href="{{ url_for('admin_product_edit', pid=p.id) }}">Edit</a>
+        <form method="post" action="{{ url_for('admin_product_delete', pid=p.id) }}" style="display:inline" onsubmit="return confirm('Delete?')">
+          <button class="btn btn-sm btn-danger">Delete</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+<h5>Orders</h5>
+<table class="table">
+  <thead><tr><th>ID</th><th>Tracking</th><th>Total</th><th>Status</th><th>Placed</th><th>Actions</th></tr></thead>
+  <tbody>
+    {% for o in orders %}
+    <tr>
+      <td>{{ o.id }}</td>
+      <td>{{ o.tracking_code }}</td>
+      <td>₹ {{ o.total_amount }}</td>
+      <td>{{ o.status }}</td>
+      <td>{{ o.created_at.strftime('%Y-%m-%d') }}</td>
+      <td>
+        <form method="post" action="{{ url_for('admin_order_update', oid=o.id) }}">
+          <select name="status" class="form-select form-select-sm d-inline" style="width:150px;display:inline-block">
+            <option value="Processing" {% if o.status=='Processing' %}selected{% endif %}>Processing</option>
+            <option value="Shipped" {% if o.status=='Shipped' %}selected{% endif %}>Shipped</option>
+            <option value="Delivered" {% if o.status=='Delivered' %}selected{% endif %}>Delivered</option>
+            <option value="Cancelled" {% if o.status=='Cancelled' %}selected{% endif %}>Cancelled</option>
+          </select>
+          <button class="btn btn-sm btn-primary">Update</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+"""
+)
+
+ADMIN_PRODUCT_FORM = BASE.replace('{% block content %}{% endblock %}',
+    """
+<h3>{{ action }} Product</h3>
+<form method="post" enctype="multipart/form-data">
+  {{ form.hidden_tag() }}
+  <div class="mb-2">{{ form.name.label }} {{ form.name(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.slug.label }} {{ form.slug(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.description.label }} {{ form.description(class_='form-control', rows=4) }}</div>
+  <div class="mb-2">{{ form.price.label }} {{ form.price(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.category.label }} {{ form.category(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.stock.label }} {{ form.stock(class_='form-control') }}</div>
+  <div class="mb-2">{{ form.image.label }} {{ form.image(class_='form-control') }}</div>
+  <button class="btn btn-primary">{{ action }}</button>
+</form>
+"""
+)
+
+# -----------------
+# Model property helpers for templates
+# -----------------
+# Provide a simple way to access order items from template: order.orderitem_set
+@property
+def order_items(self):
+    return OrderItem.query.filter_by(order_id=self.id).all()
+Order.orderitem_set = order_items
+
+# -----------------
+# Run
+# -----------------
+if __name__ == '__main__':
+    app.run(debug=True)
